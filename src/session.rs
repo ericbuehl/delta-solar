@@ -24,14 +24,14 @@ pub struct Connection<D> {
 }
 
 impl<D> Connection<D> {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             session: None,
             connections: 0,
         }
     }
 
-    pub fn reconnects(&self) -> u64 {
+    pub const fn reconnects(&self) -> u64 {
         self.connections.saturating_sub(1)
     }
 
@@ -234,7 +234,12 @@ impl Channel {
                         raw,
                         "Command response"
                     );
-                    reading.record(name, raw as f64 / scale);
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "Scaling and averaging use f64. Raw integers above 2^53 may round."
+                    )]
+                    let scaled = raw as f64 / scale;
+                    reading.record(name, scaled);
                 }
             }
             if matched {

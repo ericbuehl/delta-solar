@@ -316,10 +316,18 @@ the Pi with per-poll connections. Sequential reads remain the default because
 overlapping reads produced intermittent connection issues in earlier tests.
 Persistent connections still need verification on the Pi.
 
+GitHub Actions checks pushes and pull requests on stable Rust. The project uses
+default rustfmt formatting and forbids unsafe Rust in collector code. Cargo
+enables Clippy's `all` and `pedantic` groups plus two nursery lints for deriving
+`Eq` and identifying functions that can be `const`. CI treats warnings as errors.
+
+Run the same checks locally with `rustfmt` and `clippy` installed. On Debian or
+Ubuntu, install `libdbus-1-dev` and `pkg-config` first.
+
 ```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
 ```
 
 The Docker build compiles the release binary. Run the tests separately.

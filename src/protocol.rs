@@ -72,7 +72,7 @@ impl Command {
 #[derive(Default)]
 pub struct Decoder(Vec<u8>);
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Reply {
     pub id: [u8; 2],
     pub value: Option<i64>,
