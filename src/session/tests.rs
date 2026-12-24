@@ -6,7 +6,10 @@ use crate::{
 };
 use btleplug::api::{BDAddr, Characteristic, ValueNotification};
 use futures::channel::mpsc;
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    future::{ready, Future},
+};
 use tokio::sync::Semaphore;
 
 #[derive(Clone, Copy, Default)]
@@ -56,29 +59,29 @@ struct FakeRadio {
 impl Transport for FakeRadio {
     type Device = Device;
 
-    async fn connect(
+    fn connect(
         &self,
         _: &Config,
         _: &Inverter,
         _: Instant,
         _: &mut Timing,
-    ) -> Result<Device> {
+    ) -> impl Future<Output = Result<Device>> {
         self.connections.set(self.connections.get() + 1);
-        Ok(Device::default())
+        ready(Ok(Device::default()))
     }
 
-    async fn is_connected(&self, device: &Device) -> Result<bool> {
-        Ok(!matches!(device.fault.get(), Fault::Disconnected))
+    fn is_connected(&self, device: &Device) -> impl Future<Output = Result<bool>> {
+        ready(Ok(!matches!(device.fault.get(), Fault::Disconnected)))
     }
 
-    async fn subscribe(&self, device: &Device, _: &mut Timing) -> Result<Channel> {
+    fn subscribe(&self, device: &Device, _: &mut Timing) -> impl Future<Output = Result<Channel>> {
         self.subscriptions.set(self.subscriptions.get() + 1);
         if self.fail_subscription.get() {
-            bail!("Subscription failed");
+            return ready(Err(anyhow::anyhow!("Subscription failed")));
         }
         let (tx, rx) = mpsc::unbounded();
         device.sender.replace(Some(tx));
-        Ok(Channel {
+        ready(Ok(Channel {
             write: Characteristic {
                 uuid: WRITE,
                 service_uuid: uuid::Uuid::nil(),
@@ -86,7 +89,7 @@ impl Transport for FakeRadio {
                 descriptors: std::collections::BTreeSet::new(),
             },
             notifications: rx.boxed(),
-        })
+        }))
     }
 
     async fn write(
@@ -126,8 +129,9 @@ impl Transport for FakeRadio {
         Ok(())
     }
 
-    async fn close(&self, _: &Device, _: &Config) {
+    fn close(&self, _: &Device, _: &Config) -> impl Future<Output = ()> {
         self.closes.set(self.closes.get() + 1);
+        ready(())
     }
 }
 

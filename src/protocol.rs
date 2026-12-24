@@ -147,7 +147,7 @@ mod tests {
         assert_eq!(power.frame(), [2, 5, 1, 2, 51, 4, 121, 15, 3]);
         let frame = [2, 6, 1, 4, 51, 4, 7, 39, 154, 190, 3];
         let mut decoder = Decoder::default();
-        assert!(decoder.push(&frame[..5]).is_empty());
+        assert_eq!(decoder.push(&frame[..5]), []);
         assert_eq!(
             decoder.push(&frame[5..]),
             [Reply {
@@ -157,7 +157,7 @@ mod tests {
         );
         let mut corrupt = frame;
         corrupt[6] ^= 1;
-        assert!(decoder.push(&corrupt).is_empty());
+        assert_eq!(decoder.push(&corrupt), []);
         assert_eq!(decoder.push(&frame).len(), 1);
     }
 
