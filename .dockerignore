@@ -1,3 +1,11 @@
 target
 .git
-*.env
+**/*.env
+**/.env.*
+**/*.btsnoop
+**/*.pcap
+**/*.pcapng
+**/*.log
+**/*.lp
+**/*.tmp
+grafana-*.json

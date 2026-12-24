@@ -1,2 +1,11 @@
 /target/
 *.env
+.env.*
+!.env.example
+*.btsnoop
+*.pcap
+*.pcapng
+*.log
+*.lp
+*.tmp
+/grafana-*.json

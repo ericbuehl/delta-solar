@@ -80,7 +80,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -199,7 +199,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -318,7 +318,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -434,7 +434,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -553,7 +553,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -675,7 +675,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -797,7 +797,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -919,7 +919,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -1007,7 +1007,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -1095,7 +1095,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -1217,7 +1217,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -1336,7 +1336,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -1455,7 +1455,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -1573,7 +1573,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -1692,7 +1692,7 @@
                     "hidden": false,
                     "query": {
                       "datasource": {
-                        "name": "bg1fxsv3mmjuob"
+                        "name": "solar-influxdb"
                       },
                       "group": "influxdb",
                       "kind": "DataQuery",
@@ -2048,7 +2048,7 @@
       "timezone": "America/Los_Angeles",
       "to": "now"
     },
-    "title": "Hill Solar",
+    "title": "Delta Solar",
     "variables": [
       {
         "kind": "QueryVariable",
@@ -2070,7 +2070,7 @@
           "options": [],
           "query": {
             "datasource": {
-              "name": "bg1fxsv3mmjuob"
+              "name": "solar-influxdb"
             },
             "group": "influxdb",
             "kind": "DataQuery",
