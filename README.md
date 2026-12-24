@@ -92,13 +92,30 @@ stored timestamps remain UTC. Set dashboards to America/Los_Angeles for
 Pacific-time display and use timezone-aware day boundaries for daily totals.
 
 Each inverter has an independent Tokio polling task with a default **60-second
-minimum interval**. `POLL_MODE=sequential` (the default) permits one complete
-Bluetooth attempt (discovery, connection, read, cleanup) at a time. The slot is
-released during retry backoff so another inverter can run without overlapping
-Bluetooth sessions. `POLL_MODE=concurrent` allows overlapping reads while a shared
-radio coordinator serializes discovery, connection attempts, and disconnects.
+minimum interval**. Two settings control Bluetooth behavior independently.
 
-Every connection uses discovery; peripheral handles are not cached across reads.
+- `CONNECTION_MODE=persistent` (default, including upgrades with no setting)
+  keeps a separate BLE connection open for each inverter. Service discovery,
+  notification subscription and the Delta access exchange run once per connection.
+  Subsequent polls check the link, discard queued idle notifications and request
+  two fresh samples per field. No keepalive traffic is sent between polls.
+- `CONNECTION_MODE=per_poll` restores the previous behavior of disconnecting
+  after every attempt. Use this if the inverters reject long-lived connections.
+- `POLL_MODE=sequential` (default) runs one attempt at a time. Both links can
+  stay open while one inverter is being read. The slot is released during retry
+  backoff. `POLL_MODE=concurrent` allows overlapping reads while a shared radio
+  coordinator serializes discovery, connection attempts and disconnects.
+
+The next poll detects idle disconnects. A failed link check, closed notification
+stream, write error, failed read or expired read deadline discards that inverter's
+session. On a reused link the check is capped at two seconds and each write at
+three seconds. Two consecutive unanswered commands before the first usable
+measurement also end the attempt early. A retry gets a fresh connection and
+repeats setup within the original cycle budget. The other inverter keeps its
+session. Normal service shutdown attempts to disconnect all open sessions.
+Stop the collector temporarily if the phone app needs exclusive access.
+
+Every new connection uses discovery.
 The collector subscribes to adapter events, drains initial known-device events,
 then scans until it sees a target discovery/update or advertisement event, or
 the scan budget expires. An entry in BlueZ's known-peripheral list alone is not
@@ -120,11 +137,6 @@ connection attempts are retried; partial failed reads are discarded rather than
 merged across attempts. The next cycle starts after the configured interval, or
 at least one second after an overlong cycle finishes. Cycles for the **same**
 inverter never overlap.
-
-`POLL_MODE=sequential` avoids overlapping Bluetooth sessions and is recommended
-for this Pi and inverter combination. Concurrent reads cannot overcome another
-client holding an inverter's only BLE connection, but they add variable connection
-contention.
 
 Bluetooth timing can be tuned with environment variables:
 
@@ -158,6 +170,12 @@ and the best-effort property lookup is capped at 250 ms within the polling
 deadline. Connection, discovery, and measurement failures have distinct error
 contexts. Startup logs show the effective timing settings.
 
+Look for `Bluetooth session status` in the journal for each serial. After the
+first poll, expect `reused=true` and increasing `session_reads` and
+`uptime_seconds`. The `reconnects` count tracks new connections after the first
+for that inverter since startup. A discarded session logs the reason. On a
+reused connection, setup timings are zero and there is no new discovery RSSI.
+
 Each queued-measurement log includes:
 - **`complete=true`**: every requested command received a response.
 - **`complete=false`**: at least one command timed out; remaining samples still
@@ -174,9 +192,21 @@ the connection within the successful read attempt; `total_ms` excludes earlier
 failed attempts, polling-slot waits, and retry backoff. Use `cycle_ms` for the
 whole polling cycle.
 
-Every completed read is written to the spool before upload. Failed HTTP writes
-retain the original line and timestamp for retry; resending a point is
-idempotent for the same series/timestamp. A **single independent upload worker**
+Each polling cycle writes an `inverter_bluetooth` point with the same `serial`,
+`model` and cycle timestamp as the production reading. Its integer fields are
+
+- `uptime_seconds` for the age of the connection at the end of a successful
+  read. Failed cycles omit uptime and produce no `inverter_data` point.
+- `reconnects` for connections established after the first for this inverter
+  since collector startup. A connection counts even if the read fails later.
+  Failed connection attempts do not count. In `per_poll` mode, routine new
+  connections count too.
+- `reconnects_in_cycle` for the increase during this cycle, including retries.
+  Sum this field to count reconnects across collector restarts.
+
+Both points share one spool file. Failed HTTP writes retain the original
+payload and timestamp for retry. Resending a point is idempotent for the same
+series and timestamp. A **single independent upload worker**
 handles all inverter producers, so uploads do not block Bluetooth polling or race over
 queued files. It wakes on new readings or every ten seconds, processes up to
 100 directory entries per pass, and stops the pass on an upload error. Failures
@@ -191,6 +221,10 @@ Incomplete `.tmp` files left by abrupt termination are not uploaded.
 curl --fail-with-body -G http://127.0.0.1:8086/query \
   --data-urlencode 'db=solar' \
   --data-urlencode 'q=SELECT LAST("Power") FROM "inverter_data" GROUP BY "serial"'
+
+curl --fail-with-body -G http://127.0.0.1:8086/query \
+  --data-urlencode 'db=solar' \
+  --data-urlencode 'q=SELECT * FROM "inverter_bluetooth" GROUP BY "serial" ORDER BY time DESC LIMIT 5'
 ```
 
 Expect a separate series for each configured inverter. Nighttime/offline inverters
@@ -203,10 +237,11 @@ bluetooth`, and the journal for discovery, characteristic or command timeouts.
 
 Import [`grafana/solar-dashboard.json`](grafana/solar-dashboard.json) into
 **Grafana 13.2.1** using **Dashboards → New → Import → Upload dashboard JSON file**.
-The file uses Grafana's classic dashboard format and built-in panels; no additional
-plugins are needed.
+The **Hill Solar** dashboard uses Grafana's `dashboard.grafana.app/v2` format,
+the UID `delta-solar-inverters` and built-in panels.
 
-First create an **InfluxDB** datasource under **Connections → Data sources**:
+For a new installation, first create an **InfluxDB** datasource under
+**Connections → Data sources** using these settings.
 
 | Setting | Value |
 | --- | --- |
@@ -219,8 +254,10 @@ First create an **InfluxDB** datasource under **Connections → Data sources**:
 
 The URL must be reachable **from the Grafana server**. Use `127.0.0.1` only if
 Grafana shares the InfluxDB host's network namespace; a separate Grafana container
-usually needs the Pi's hostname or IP instead. Click **Save & test**, then choose
-that datasource for **Solar InfluxDB** during dashboard import.
+usually needs the Pi's hostname or IP instead. Click **Save & test**. The export
+references the Hill Solar InfluxDB datasource UID `bg1fxsv3mmjuob` directly.
+If yours differs, replace every occurrence of that UID in a copy of the JSON
+before importing, including the inverter selector's query.
 
 The dashboard includes:
 
@@ -229,9 +266,17 @@ The dashboard includes:
 - AC voltage, current, and frequency.
 - PV1–PV4 voltage and current panels repeated for each selected inverter.
 - Last Power sample timestamps and Power sample counts per one-minute bucket.
+- Bluetooth connection uptime, reconnects since startup and reconnects per
+  interval for each selected inverter. The bar chart legend totals reconnects
+  over the selected range. Compare spikes with uptime drops and missing samples.
+
+For an existing installation, rebuild and restart the collector and reimport
+the dashboard JSON with the same UID. Bluetooth history starts with the updated
+collector. Earlier journal entries are not imported. No database migration is
+required.
 
 The **Inverter** selector discovers serial tags automatically and defaults to all
-inverters. Time display is `America/Los_Angeles`, the initial range is 24 hours,
+inverters. Time display is `America/Los_Angeles`, the initial range is one hour,
 and refresh is every minute. Series colors are assigned automatically by name.
 The selector reloads its inverter list when the dashboard loads; reload after a
 new inverter has written data to discover it. The **recent power** card always
@@ -257,9 +302,7 @@ avoid that particular shift. Edge buckets may be partial.
 If panels are empty, verify the datasource database and widen the time range
 (inverters may be offline at night). The query in **Verify collection** above
 checks whether `Power` exists for each configured identifier. Use a panel's
-**Inspect → Query** to troubleshoot datasource errors. The JSON uses an import-time `${DS_SOLAR}`
-placeholder; for file provisioning instead of UI import, replace it with your
-actual InfluxDB datasource UID and remove `__inputs`.
+**Inspect → Query** to troubleshoot datasource errors.
 
 ## Protocol status and development
 
@@ -268,9 +311,9 @@ The decoder validates CRCs, reassembles fragmented frames, and matches replies
 to command IDs. Captured clock-setting commands are deliberately omitted to
 avoid replaying upstream's fixed 2021 date/time. The captured access exchange
 is retained. Both inverters have returned readings and uploaded successfully on
-the Pi; sequential mode is the operational default based on hardware testing.
-Concurrent mode remains available but is not recommended while overlapping
-Bluetooth sessions produce intermittent connection issues.
+the Pi with per-poll connections. Sequential reads remain the default because
+overlapping reads produced intermittent connection issues in earlier tests.
+Persistent connections still need verification on the Pi.
 
 ```sh
 cargo test --locked
@@ -278,8 +321,12 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The Docker build runs tests on Linux before compiling the release binary.
+The Docker build compiles the release binary. Run the tests separately.
 Build on the Pi for native ARM64, or use a builder configured for linux/arm64.
 Local protocol tests do not establish that the device handshake works: final
 acceptance requires connecting to the configured inverters on the Pi and confirming
-separate measurements in InfluxDB.
+separate measurements in InfluxDB. To check persistence, observe both serials
+across several daylight polls. Verify that `session_reads` increases for each
+and check the Power sample count panel for missed minutes. If either inverter
+repeatedly drops its link between polls, set `CONNECTION_MODE=per_poll` in
+`/etc/solar-inverters.env` and restart the service to compare.

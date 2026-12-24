@@ -1,8 +1,13 @@
 mod protocol;
+mod session;
+
+use session::{Channel, Connection, ConnectionMode, Transport};
 
 use anyhow::{bail, Context, Result};
 use btleplug::{
-    api::{Central, CentralEvent, Manager as _, Peripheral as _, ScanFilter, WriteType},
+    api::{
+        Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
+    },
     platform::{Adapter, Manager, Peripheral},
 };
 use futures::{FutureExt, Stream, StreamExt};
@@ -47,6 +52,7 @@ struct ReadQuality {
 // response timeouts.
 #[derive(Default)]
 struct Timing {
+    uptime_seconds: u64,
     scan_ms: u64,
     connect_attempt_ms: u64,
     service_discovery_ms: u64,
@@ -72,6 +78,7 @@ struct Config {
     poll_timeout: Duration,
     adapter: usize,
     concurrent: bool,
+    connection_mode: ConnectionMode,
     scan_duration_seconds: u64,
     inter_command_sleep_ms: u64,
     disconnect_timeout_seconds: u64,
@@ -135,6 +142,7 @@ impl Config {
             interval: Duration::from_secs(interval),
             poll_timeout: Duration::from_secs(poll_timeout),
             adapter: setting("BLUETOOTH_ADAPTER_INDEX", "0").parse()?,
+            connection_mode: setting("CONNECTION_MODE", "persistent").parse()?,
             concurrent: match setting("POLL_MODE", "sequential").as_str() {
                 "concurrent" => true,
                 "sequential" => false,
@@ -147,161 +155,32 @@ impl Config {
     }
 }
 
-async fn collect(
-    config: &Config,
-    device: &Peripheral,
-    timing: &mut Timing,
-) -> Result<(BTreeMap<String, f64>, ReadQuality)> {
-    debug!(stage = "services", "Discovering GATT services");
-    let discovery_start = Instant::now();
-    device
-        .discover_services()
-        .await
-        .context("Discover GATT services")?;
-    timing.service_discovery_ms = discovery_start.elapsed().as_millis() as u64;
-
-    let chars = device.characteristics();
-    let write = chars
-        .iter()
-        .find(|c| c.uuid == WRITE)
-        .context("Delta write characteristic missing")?;
-    let notify = chars
-        .iter()
-        .find(|c| c.uuid == NOTIFY)
-        .context("Delta notify characteristic missing")?;
-    let sub_start = Instant::now();
-    let mut notifications = device.notifications().await?;
-    device
-        .subscribe(notify)
-        .await
-        .context("Subscribe to measurements")?;
-    timing.subscription_ms = sub_start.elapsed().as_millis() as u64;
-
-    debug!(stage = "read", "Reading measurements");
-    let mut decoder = protocol::Decoder::default();
-    let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    let mut quality = ReadQuality::default();
-    // Upstream's access command, without replaying its captured clock-setting writes.
-    let mut commands = vec![vec![0, 9], vec![120, 5], vec![100, 253, 25, 132]];
-    for _ in 0..2 {
-        commands.extend(protocol::FIELDS.iter().map(|(_, a, b, _)| vec![*a, *b]));
+// Spool both points together. A failed poll still records any new connections,
+// without creating a production sample or claiming the link is still up.
+fn cycle_payload(
+    serial: &str,
+    timestamp: i64,
+    reading: Option<(&BTreeMap<String, f64>, u64)>,
+    previous_reconnects: u64,
+    reconnects: u64,
+) -> String {
+    let tags = format!("model=M4-TL-US,serial={serial}");
+    let delta = reconnects - previous_reconnects;
+    let mut body = String::new();
+    let mut metrics = format!("reconnects={reconnects}i,reconnects_in_cycle={delta}i");
+    if let Some((fields, uptime)) = reading {
+        let fields = fields
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        body.push_str(&format!("inverter_data,{tags} {fields} {timestamp}\n"));
+        metrics.push_str(&format!(",uptime_seconds={uptime}i"));
     }
-    let command_loop_start = Instant::now();
-    for payload in commands {
-        quality.commands_requested += 1;
-        let write_start = Instant::now();
-        device
-            .write(write, &protocol::command(&payload), WriteType::WithResponse)
-            .await?;
-
-        let response_start = Instant::now();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut matched = false;
-        loop {
-            let notification = match timeout(
-                deadline.saturating_duration_since(Instant::now()),
-                notifications.next(),
-            )
-            .await
-            {
-                Ok(Some(n)) => n,
-                Ok(None) => bail!("Bluetooth notification stream ended"),
-                Err(_) => {
-                    quality.commands_timed_out += 1;
-                    let elapsed = response_start.elapsed().as_millis() as u64;
-                    timing.response_wait_ms += elapsed;
-                    warn!(
-                        command = ?payload,
-                        response_ms = elapsed,
-                        "No response to command"
-                    );
-                    break;
-                }
-            };
-            if notification.uuid != NOTIFY {
-                continue;
-            }
-            for frame in decoder.push(&notification.value) {
-                if frame[4..6] != payload[..2] {
-                    continue;
-                }
-                matched = true;
-                if let Some(raw) = protocol::value(&frame) {
-                    if raw < 0 {
-                        continue;
-                    }
-                    if let Some((name, _, _, scale)) = protocol::FIELDS
-                        .iter()
-                        .find(|(_, a, b, _)| *a == frame[4] && *b == frame[5])
-                    {
-                        let elapsed = response_start.elapsed().as_millis() as u64;
-                        timing.response_wait_ms += elapsed;
-                        debug!(
-                            command = ?payload,
-                            response_ms = elapsed,
-                            field = %name,
-                            raw = raw,
-                            "Command response"
-                        );
-                        *quality.samples_by_field.entry((*name).into()).or_insert(0) += 1;
-                        samples
-                            .entry((*name).into())
-                            .or_default()
-                            .push(raw as f64 / scale);
-                    }
-                }
-            }
-            if matched {
-                break;
-            }
-        }
-
-        let sleep_start = Instant::now();
-        sleep(Duration::from_millis(config.inter_command_sleep_ms)).await;
-        timing.sleep_ms += sleep_start.elapsed().as_millis() as u64;
-
-        if payload == [0, 9] {
-            // Nonstandard access packet captured by upstream immediately after
-            // SerialNumber. Its response is not a normal Delta framed reading.
-            device
-                .write(
-                    write,
-                    &[1, 101, 180, 52, 0, 1, 234, 60],
-                    WriteType::WithResponse,
-                )
-                .await?;
-            let access_sleep_start = Instant::now();
-            sleep(Duration::from_millis(config.inter_command_sleep_ms)).await;
-            timing.sleep_ms += access_sleep_start.elapsed().as_millis() as u64;
-        }
-
-        // Track slow commands (>1 s end-to-end) for tuning.
-        let command_elapsed = write_start.elapsed().as_millis() as u64;
-        if command_elapsed > 1000 {
-            timing
-                .slow_commands
-                .push((payload[0] as u16, payload[1] as u16, command_elapsed));
-        }
-    }
-    timing.command_ms += command_loop_start.elapsed().as_millis() as u64;
-
-    if samples.is_empty() {
-        bail!("No usable measurements received");
-    }
-    let fields = samples
-        .into_iter()
-        .map(|(name, values)| (name, values.iter().sum::<f64>() / values.len() as f64))
-        .collect();
-    Ok((fields, quality))
-}
-
-fn line(serial: &str, fields: &BTreeMap<String, f64>, timestamp: i64) -> String {
-    let fields = fields
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("inverter_data,model=M4-TL-US,serial={serial} {fields} {timestamp}\n")
+    body.push_str(&format!(
+        "inverter_bluetooth,{tags} {metrics} {timestamp}\n"
+    ));
+    body
 }
 
 async fn enqueue(dir: &Path, line: &str) -> Result<()> {
@@ -350,7 +229,7 @@ fn discard_ready_events<S: Stream + Unpin>(events: &mut S) -> Result<()> {
     loop {
         match events.next().now_or_never() {
             Some(Some(_)) => {}
-            Some(None) => bail!("Bluetooth discovery event stream ended"),
+            Some(None) => bail!("Bluetooth event stream ended"),
             None => return Ok(()),
         }
     }
@@ -377,7 +256,9 @@ struct Radio {
     ready_at: Mutex<Instant>,
 }
 
-impl Radio {
+impl Transport for Radio {
+    type Device = Peripheral;
+
     async fn connect(
         &self,
         config: &Config,
@@ -402,7 +283,7 @@ impl Radio {
                     .events()
                     .await
                     .context("Subscribe to discovery events")?;
-                discard_ready_events(&mut events)?;
+                discard_ready_events(&mut events).context("Drain discovery events")?;
                 self.adapter
                     .start_scan(ScanFilter::default())
                     .await
@@ -500,55 +381,70 @@ impl Radio {
         }
     }
 
-    async fn read(
-        &self,
-        config: &Config,
-        inverter: &Inverter,
-        deadline: Instant,
-    ) -> Result<(BTreeMap<String, f64>, ReadQuality, Timing)> {
-        let cycle_start = Instant::now();
+    async fn is_connected(&self, device: &Peripheral) -> Result<bool> {
+        Ok(device.is_connected().await?)
+    }
 
-        let mut timing = Timing::default();
-        let device = self
-            .connect(config, inverter, deadline, &mut timing)
-            .await?;
-        info!(
-            connection_ms = timing.connect_attempt_ms,
-            scan_ms = timing.scan_ms,
-            "Bluetooth connected"
-        );
-
-        let result = timeout_at(deadline, collect(config, &device, &mut timing))
+    async fn subscribe(&self, device: &Peripheral, timing: &mut Timing) -> Result<Channel> {
+        debug!(stage = "services", "Discovering GATT services");
+        let discovery_start = Instant::now();
+        device
+            .discover_services()
             .await
-            .context("Measurement read timed out");
+            .context("Discover GATT services")?;
+        timing.service_discovery_ms = discovery_start.elapsed().as_millis() as u64;
 
-        // Cleanup is outside the read timeout. Serializing it avoids overlapping
-        // radio control operations and enforces a cooldown before the next connect.
+        let chars = device.characteristics();
+        let write = chars
+            .iter()
+            .find(|c| c.uuid == WRITE)
+            .context("Delta write characteristic missing")?;
+        let notify = chars
+            .iter()
+            .find(|c| c.uuid == NOTIFY)
+            .context("Delta notify characteristic missing")?;
+        let sub_start = Instant::now();
+        let notifications = device.notifications().await?;
+        device
+            .subscribe(notify)
+            .await
+            .context("Subscribe to measurements")?;
+        timing.subscription_ms = sub_start.elapsed().as_millis() as u64;
+
+        Ok(Channel {
+            write: write.clone(),
+            notifications,
+        })
+    }
+
+    async fn write(
+        &self,
+        device: &Peripheral,
+        characteristic: &Characteristic,
+        data: &[u8],
+    ) -> Result<()> {
+        device
+            .write(characteristic, data, WriteType::WithResponse)
+            .await?;
+        Ok(())
+    }
+
+    async fn close(&self, device: &Peripheral, config: &Config) {
         let mut ready_at = self.ready_at.lock().await;
-        let disconnect_start = Instant::now();
-        let disconnected = disconnect(&device, config.disconnect_timeout_seconds).await;
-        let disconnect_ms = disconnect_start.elapsed().as_millis() as u64;
-        debug!(disconnected, disconnect_ms, "Bluetooth cleanup finished");
+        disconnect(device, config.disconnect_timeout_seconds).await;
         *ready_at = Instant::now() + Duration::from_secs(2);
-
-        let (fields, quality) = result?.context("Collect measurements")?;
-        timing.disconnect_ms = disconnect_ms;
-        timing.total_ms = cycle_start.elapsed().as_millis() as u64;
-        Ok((fields, quality, timing))
     }
 }
 
-async fn disconnect(device: &Peripheral, timeout_seconds: u64) -> bool {
+async fn disconnect(device: &Peripheral, timeout_seconds: u64) {
     info!(stage = "disconnect", "Disconnecting Bluetooth");
     match timeout(Duration::from_secs(timeout_seconds), device.disconnect()).await {
-        Ok(Ok(())) => true,
+        Ok(Ok(())) => debug!("Bluetooth disconnected"),
         Ok(Err(error)) => {
             warn!(%error, "Bluetooth disconnect failed");
-            false
         }
         Err(_) => {
             warn!("Bluetooth disconnect timed out");
-            false
         }
     }
 }
@@ -561,15 +457,14 @@ fn retry_delay(attempt: u32) -> Duration {
 
 // The operation must bound its own I/O by deadline, then finish cleanup. Do not
 // cancel the entire operation here: that could leave a scan/connection active.
-async fn retry_read<T, F, Fut>(
+async fn retry_read<T, F>(
     deadline: Instant,
     slots: &Semaphore,
     stats: &mut RetryStats,
     mut operation: F,
 ) -> Result<T>
 where
-    F: FnMut(Instant) -> Fut,
-    Fut: Future<Output = Result<T>>,
+    F: AsyncFnMut(Instant) -> Result<T>,
 {
     let mut last_error = anyhow::anyhow!("Polling budget expired");
     for attempt in 1..=MAX_ATTEMPTS {
@@ -609,8 +504,8 @@ where
             "Starting read attempt"
         );
         let result = operation(deadline).await;
-        // Keep the complete Bluetooth session sequential, but let another inverter
-        // use the slot while this one backs off. Cleanup finishes inside operation.
+        // Release the slot between attempts so another inverter can poll
+        // while this one backs off. Cleanup finishes inside operation.
         drop(slot);
         match result {
             Ok(value) => {
@@ -645,6 +540,7 @@ async fn poll_inverter(
     config: &Config,
     inverter: &Inverter,
     radio: &Radio,
+    connection: &mut Connection<Peripheral>,
     slots: &Semaphore,
     uploads: &Notify,
 ) -> Result<()> {
@@ -658,18 +554,30 @@ async fn poll_inverter(
             .timestamp_nanos_opt()
             .expect("UTC timestamp fits i64");
         let mut retry_stats = RetryStats::default();
+        let previous_reconnects = connection.reconnects();
         let result = retry_read(
             started + config.poll_timeout,
             slots,
             &mut retry_stats,
-            |deadline| radio.read(config, inverter, deadline),
+            async |deadline| connection.read(radio, config, inverter, deadline).await,
         )
         .await;
         cycles += 1;
+        let reading = result
+            .as_ref()
+            .ok()
+            .map(|(fields, _, timing)| (fields, timing.uptime_seconds));
+        let payload = cycle_payload(
+            &inverter.serial,
+            timestamp,
+            reading,
+            previous_reconnects,
+            connection.reconnects(),
+        );
+        enqueue(&config.spool, &payload).await?;
+        uploads.notify_one();
         match result {
             Ok((fields, quality, timing)) => {
-                enqueue(&config.spool, &line(&inverter.serial, &fields, timestamp)).await?;
-                uploads.notify_one();
                 last_success = Some(Instant::now());
                 successes += 1;
                 let complete = quality.commands_timed_out == 0;
@@ -736,7 +644,7 @@ async fn upload_worker(client: &reqwest::Client, config: &Config, uploads: &Noti
     }
 }
 
-async fn run(config: Config) -> Result<()> {
+async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<()> {
     fs::create_dir_all(&config.spool).await?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -746,7 +654,7 @@ async fn run(config: Config) -> Result<()> {
     let adapter = adapters
         .get(config.adapter)
         .context("Bluetooth adapter not found; check host BlueZ and adapter index")?;
-    info!(adapter = %adapter.adapter_info().await?, concurrent = config.concurrent,
+    info!(adapter = %adapter.adapter_info().await?, concurrent = config.concurrent, connection_mode = ?config.connection_mode,
         poll_timeout_seconds = config.poll_timeout.as_secs(), max_attempts = MAX_ATTEMPTS,
         scan_duration_seconds = config.scan_duration_seconds,
         disconnect_timeout_seconds = config.disconnect_timeout_seconds, "Starting collector");
@@ -760,14 +668,29 @@ async fn run(config: Config) -> Result<()> {
         1
     });
     let uploads = Notify::new();
-    let workers = futures::future::try_join_all(config.inverters.iter().map(|inverter| {
-        poll_inverter(&config, inverter, &radio, &slots, &uploads)
+    let mut connections: Vec<_> = config.inverters.iter().map(|_| Connection::new()).collect();
+    let result = {
+        let workers =
+            futures::future::try_join_all(config.inverters.iter().zip(&mut connections).map(
+                |(inverter, connection)| {
+                    poll_inverter(&config, inverter, &radio, connection, &slots, &uploads)
+                        .instrument(tracing::info_span!("inverter", serial = %inverter.serial))
+                },
+            ));
+        tokio::select! {
+            result = workers => result.map(|_| ()),
+            result = upload_worker(&client, &config, &uploads) => result,
+            _ = shutdown => { info!("Shutting down"); Ok(()) }
+        }
+    };
+    // Workers have stopped. Release live links so the inverters can advertise again.
+    for (inverter, connection) in config.inverters.iter().zip(&mut connections) {
+        connection
+            .close(&radio, &config)
             .instrument(tracing::info_span!("inverter", serial = %inverter.serial))
-    }));
-    tokio::select! {
-        result = workers => { result?; Ok(()) },
-        result = upload_worker(&client, &config, &uploads) => result,
+            .await;
     }
+    result
 }
 
 #[tokio::main]
@@ -779,14 +702,30 @@ async fn main() -> Result<()> {
     let config = Config::load()?;
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        result = run(config) => result,
-        _ = async {
-            #[cfg(unix)]
-            tokio::select! { _ = terminate.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
-            #[cfg(not(unix))]
-            let _ = tokio::signal::ctrl_c().await;
-        } => { info!("Shutting down"); Ok(()) }
+    run(config, async {
+        #[cfg(unix)]
+        tokio::select! { _ = terminate.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+#[cfg(test)]
+fn test_config() -> Config {
+    Config {
+        inverters: vec![],
+        url: String::new(),
+        database: "solar".into(),
+        spool: PathBuf::new(),
+        interval: Duration::from_secs(60),
+        poll_timeout: Duration::from_secs(45),
+        adapter: 0,
+        concurrent: false,
+        connection_mode: ConnectionMode::Persistent,
+        scan_duration_seconds: 5,
+        inter_command_sleep_ms: 100,
+        disconnect_timeout_seconds: 5,
     }
 }
 
@@ -1019,17 +958,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn failed_cycle_records_reconnects_without_uptime_or_production() {
+        assert_eq!(
+            cycle_payload("example-b", 123, None, 3, 5),
+            "inverter_bluetooth,model=M4-TL-US,serial=example-b reconnects=5i,reconnects_in_cycle=2i 123\n"
+        );
+    }
+
     #[tokio::test]
-    async fn upload_failure_retains_point_then_success_removes_it() -> Result<()> {
+    async fn upload_failure_retains_both_points_then_success_removes_them() -> Result<()> {
         let spool = env::temp_dir().join(format!("delta-solar-test-{}", Uuid::new_v4()));
         fs::create_dir(&spool).await?;
         let fields = BTreeMap::from([("Power".into(), 0.0)]);
-        let point = line("example-a", &fields, 123456789);
+        let point = cycle_payload("example-a", 123456789, Some((&fields, 241)), 0, 0);
         assert_eq!(
             point,
-            "inverter_data,model=M4-TL-US,serial=example-a Power=0 123456789\n"
+            "inverter_data,model=M4-TL-US,serial=example-a Power=0 123456789\n\
+             inverter_bluetooth,model=M4-TL-US,serial=example-a reconnects=0i,reconnects_in_cycle=0i,uptime_seconds=241i 123456789\n"
         );
-        assert_ne!(point, line("example-b", &fields, 123456789));
         enqueue(&spool, &point).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
@@ -1060,17 +1007,9 @@ mod tests {
             }
         });
         let config = Config {
-            inverters: vec![],
             url,
-            database: "solar".into(),
             spool: spool.clone(),
-            interval: Duration::from_secs(60),
-            poll_timeout: Duration::from_secs(45),
-            adapter: 0,
-            concurrent: true,
-            scan_duration_seconds: 5,
-            inter_command_sleep_ms: 100,
-            disconnect_timeout_seconds: 5,
+            ..test_config()
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
