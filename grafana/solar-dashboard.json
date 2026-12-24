@@ -558,10 +558,10 @@
                       "group": "influxdb",
                       "kind": "DataQuery",
                       "spec": {
-                        "rawQuery": true,
-                        "resultFormat": "time_series",
                         "alias": "Inverter $tag_serial",
-                        "query": "SELECT LAST(\"uptime_seconds\") FROM \"inverter_bluetooth\" WHERE $timeFilter AND \"model\" = 'M4-TL-US' AND \"serial\" =~ /^${serial:regex}$/ GROUP BY time($__interval), \"serial\" fill(null)"
+                        "query": "SELECT LAST(\"uptime_seconds\") FROM \"inverter_bluetooth\" WHERE $timeFilter AND \"model\" = 'M4-TL-US' AND \"serial\" =~ /^${serial:regex}$/ GROUP BY time($__interval), \"serial\" fill(null)",
+                        "rawQuery": true,
+                        "resultFormat": "time_series"
                       },
                       "version": "v0"
                     },
@@ -680,10 +680,10 @@
                       "group": "influxdb",
                       "kind": "DataQuery",
                       "spec": {
-                        "rawQuery": true,
-                        "resultFormat": "time_series",
                         "alias": "Inverter $tag_serial",
-                        "query": "SELECT LAST(\"reconnects\") FROM \"inverter_bluetooth\" WHERE $timeFilter AND \"model\" = 'M4-TL-US' AND \"serial\" =~ /^${serial:regex}$/ GROUP BY time($__interval), \"serial\" fill(null)"
+                        "query": "SELECT LAST(\"reconnects\") FROM \"inverter_bluetooth\" WHERE $timeFilter AND \"model\" = 'M4-TL-US' AND \"serial\" =~ /^${serial:regex}$/ GROUP BY time($__interval), \"serial\" fill(null)",
+                        "rawQuery": true,
+                        "resultFormat": "time_series"
                       },
                       "version": "v0"
                     },
@@ -716,6 +716,7 @@
                     "axisColorMode": "text",
                     "axisLabel": "",
                     "axisPlacement": "auto",
+                    "axisSoftMax": 1,
                     "barAlignment": 0,
                     "barWidthFactor": 0.6,
                     "drawStyle": "line",
@@ -742,8 +743,7 @@
                     },
                     "thresholdsStyle": {
                       "mode": "off"
-                    },
-                    "axisSoftMax": 1
+                    }
                   },
                   "decimals": 0,
                   "min": 0,
@@ -802,10 +802,10 @@
                       "group": "influxdb",
                       "kind": "DataQuery",
                       "spec": {
-                        "rawQuery": true,
-                        "resultFormat": "time_series",
                         "alias": "Inverter $tag_serial",
-                        "query": "SELECT SUM(\"reconnects_in_cycle\") FROM \"inverter_bluetooth\" WHERE $timeFilter AND \"model\" = 'M4-TL-US' AND \"serial\" =~ /^${serial:regex}$/ GROUP BY time($__interval), \"serial\" fill(null)"
+                        "query": "SELECT SUM(\"reconnects_in_cycle\") FROM \"inverter_bluetooth\" WHERE $timeFilter AND \"model\" = 'M4-TL-US' AND \"serial\" =~ /^${serial:regex}$/ GROUP BY time($__interval), \"serial\" fill(null)",
+                        "rawQuery": true,
+                        "resultFormat": "time_series"
                       },
                       "version": "v0"
                     },
@@ -838,6 +838,7 @@
                     "axisColorMode": "text",
                     "axisLabel": "",
                     "axisPlacement": "auto",
+                    "axisSoftMax": 1,
                     "barAlignment": 0,
                     "barWidthFactor": 0.6,
                     "drawStyle": "bars",
@@ -864,8 +865,7 @@
                     },
                     "thresholdsStyle": {
                       "mode": "off"
-                    },
-                    "axisSoftMax": 1
+                    }
                   },
                   "decimals": 0,
                   "min": 0,
