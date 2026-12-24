@@ -1,0 +1,24 @@
+name: Rust
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install stable Rust with rustfmt and Clippy
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --override
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Install Bluetooth build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+      - name: Lint
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test --locked
