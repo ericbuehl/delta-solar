@@ -48,8 +48,9 @@ sudo journalctl -u solar-inverters.service -f
 
 Before starting the service, replace the example `INVERTERS` entries in
 `/etc/solar-inverters.env` with your installation's comma-separated `serial=MAC`
-pairs. Each identifier and MAC must be unique; identifiers may contain ASCII
-letters, digits, and hyphens. The collector loads these identifiers from the
+pairs. Each identifier and MAC must be unique. MAC addresses are case-insensitive
+and accept both `AA:BB:CC:DD:EE:FF` and `AABBCCDDEEFF`. Identifiers may contain
+ASCII letters, digits, and hyphens. The collector loads these identifiers from the
 environment and writes them as InfluxDB `serial` tags; Grafana discovers them
 from those tags. Keep identifiers stable to preserve continuity with existing
 data. Local `*.env` files are ignored by Git.
@@ -187,10 +188,10 @@ Debug logging adds discovery, connection, read, and disconnect stages. Field
 values in logs are rounded to three decimal places; stored precision is unchanged.
 `command_ms` measures the full command loop once, including writes, response
 waits, and inter-command sleeps. `sleep_ms` and `response_wait_ms` are components
-of that duration, not additional phases to add to it. `connection_ms` measures
-the connection within the successful read attempt; `total_ms` excludes earlier
-failed attempts, polling-slot waits, and retry backoff. Use `cycle_ms` for the
-whole polling cycle.
+of that duration. Response time includes setup commands, unsupported replies
+and timeouts. `connection_ms` measures the connection within the successful read
+attempt. `total_ms` excludes earlier failed attempts, polling-slot waits, and
+retry backoff. Use `cycle_ms` for the whole polling cycle.
 
 Each polling cycle writes an `inverter_bluetooth` point with the same `serial`,
 `model` and cycle timestamp as the production reading. Its integer fields are
@@ -209,7 +210,7 @@ payload and timestamp for retry. Resending a point is idempotent for the same
 series and timestamp. A **single independent upload worker**
 handles all inverter producers, so uploads do not block Bluetooth polling or race over
 queued files. It wakes on new readings or every ten seconds, processes up to
-100 directory entries per pass, and stops the pass on an upload error. Failures
+100 completed `.lp` files per pass, and stops the pass on an upload error. Failures
 have a minimum ten-second retry delay. Successful uploads are logged individually.
 The spool has no automatic
 expiry or size limit: monitor the volume's disk use during prolonged outages.

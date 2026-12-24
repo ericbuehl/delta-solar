@@ -1,5 +1,10 @@
 use super::*;
-use crate::{retry_read, test_config, RetryStats, WRITE};
+use crate::{
+    config::test_config,
+    radio::WRITE,
+    retry::{retry_read, RetryStats},
+};
+use btleplug::api::{BDAddr, Characteristic, ValueNotification};
 use futures::channel::mpsc;
 use std::cell::{Cell, RefCell};
 use tokio::sync::Semaphore;
@@ -10,6 +15,7 @@ enum Fault {
     None,
     Disconnected,
     Silent,
+    Partial,
     StuckWrite,
     ClosedStream,
 }
@@ -77,7 +83,7 @@ impl Transport for FakeRadio {
                 uuid: WRITE,
                 service_uuid: uuid::Uuid::nil(),
                 properties: btleplug::api::CharPropFlags::WRITE,
-                descriptors: Default::default(),
+                descriptors: std::collections::BTreeSet::new(),
             },
             notifications: rx.boxed(),
         })
@@ -98,6 +104,18 @@ impl Transport for FakeRadio {
                 device.sender.take();
                 return Ok(());
             }
+            Fault::Partial => match &data[4..6] {
+                [51, 1] => return Ok(()), // Missing
+                [51, 2] => {
+                    device.reply(&[51, 2], u16::MAX); // Signed -1
+                    return Ok(());
+                }
+                [51, 3] => {
+                    device.reply(&[51, 3], 0);
+                    return Ok(());
+                }
+                _ => {}
+            },
             Fault::None => {}
         }
         if data == [1, 101, 180, 52, 0, 1, 234, 60] {
@@ -116,25 +134,12 @@ impl Transport for FakeRadio {
 fn inverter(serial: &str) -> Inverter {
     Inverter {
         serial: serial.to_string(),
-        mac: String::new(),
+        mac: BDAddr::default(),
     }
 }
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(45)
-}
-
-#[test]
-fn connection_modes() {
-    assert_eq!(
-        "persistent".parse::<ConnectionMode>().unwrap(),
-        ConnectionMode::Persistent
-    );
-    assert_eq!(
-        "per_poll".parse::<ConnectionMode>().unwrap(),
-        ConnectionMode::PerPoll
-    );
-    assert!("invalid".parse::<ConnectionMode>().is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -144,18 +149,18 @@ async fn reuses_subscription_and_discards_idle_replies() -> Result<()> {
     let mut link = Connection::new();
     let a = inverter("a");
     assert_eq!(link.reconnects(), 0);
-    let (_, first, first_timing) = link.read(&radio, &config, &a, deadline()).await?;
+    let first = link.read(&radio, &config, &a, deadline()).await?;
     assert_eq!(link.reconnects(), 0);
     assert_eq!(first.commands_requested, 29);
     sleep(config.interval).await;
     link.session.as_ref().unwrap().device.reply(&[21, 45], 9900);
-    let (fields, second, second_timing) = link.read(&radio, &config, &a, deadline()).await?;
+    let second = link.read(&radio, &config, &a, deadline()).await?;
     assert!(
-        second_timing.uptime_seconds >= first_timing.uptime_seconds + config.interval.as_secs()
+        second.timing.uptime_seconds >= first.timing.uptime_seconds + config.interval.as_secs()
     );
     assert_eq!(link.reconnects(), 0);
-    assert_eq!(fields["DailyEnergy"], 1.5);
-    assert_eq!(second.samples_by_field["Power"], 2);
+    assert!((second.samples["DailyEnergy"].mean() - 1.5).abs() < f64::EPSILON);
+    assert_eq!(second.samples["Power"].count, 2);
     assert_eq!(second.commands_requested, 26);
     assert_eq!(radio.connections.get(), 1);
     assert_eq!(radio.subscriptions.get(), 1);
@@ -184,16 +189,15 @@ async fn stale_link_reconnects_within_cycle_without_disturbing_peer() -> Result<
         sleep(config.interval).await;
         one.session.as_ref().unwrap().device.fault.set(fault);
         let mut stats = RetryStats::default();
-        let (fields, _, timing) =
-            retry_read(deadline(), &Semaphore::new(1), &mut stats, async |end| {
-                one.read(&radio, &config, &a, end).await
-            })
-            .await?;
+        let reading = retry_read(deadline(), &Semaphore::new(1), &mut stats, async |end| {
+            one.read(&radio, &config, &a, end).await
+        })
+        .await?;
         assert_eq!(stats.attempts_used, 2);
-        assert_eq!(fields["Power"], 1.5);
-        let (_, _, peer) = two.read(&radio, &config, &b, deadline()).await?;
-        assert!(timing.uptime_seconds < config.interval.as_secs());
-        assert!(peer.uptime_seconds >= config.interval.as_secs());
+        assert!((reading.samples["Power"].mean() - 1.5).abs() < f64::EPSILON);
+        let peer = two.read(&radio, &config, &b, deadline()).await?;
+        assert!(reading.timing.uptime_seconds < config.interval.as_secs());
+        assert!(peer.timing.uptime_seconds >= config.interval.as_secs());
         assert_eq!(one.reconnects(), 1);
         assert_eq!(two.reconnects(), 0);
         assert_eq!(one.session.as_ref().unwrap().reads, 1);
@@ -242,5 +246,30 @@ async fn per_poll_still_disconnects_after_each_read() -> Result<()> {
         assert_eq!(radio.handshakes.get(), n);
         assert_eq!(radio.closes.get(), n);
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_read_counts_only_timeouts_and_keeps_zero_samples() -> Result<()> {
+    let radio = FakeRadio::default();
+    let config = test_config();
+    let mut link = Connection::new();
+    let a = inverter("a");
+    link.read(&radio, &config, &a, deadline()).await?;
+    link.session
+        .as_ref()
+        .unwrap()
+        .device
+        .fault
+        .set(Fault::Partial);
+
+    let reading = link.read(&radio, &config, &a, deadline()).await?;
+    assert_eq!(reading.commands_timed_out, 2);
+    assert_eq!(reading.timing.response_wait_ms, 4000);
+    assert!(!reading.samples.contains_key("ACVoltage"));
+    assert!(!reading.samples.contains_key("ACFrequency"));
+    assert_eq!(reading.samples["ACCurrent"].count, 2);
+    assert!(reading.samples["ACCurrent"].mean().abs() < f64::EPSILON);
+    assert_eq!(radio.closes.get(), 0);
     Ok(())
 }
