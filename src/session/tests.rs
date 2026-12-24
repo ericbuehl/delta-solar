@@ -4,7 +4,7 @@ use crate::{
     radio::WRITE,
     retry::{retry_read, RetryStats},
 };
-use btleplug::api::{BDAddr, Characteristic, ValueNotification};
+use btleplug::api::{Characteristic, ValueNotification};
 use futures::channel::mpsc;
 use std::{
     cell::{Cell, RefCell},
@@ -138,7 +138,7 @@ impl Transport for FakeRadio {
 fn inverter(serial: &str) -> Inverter {
     Inverter {
         serial: serial.to_string(),
-        mac: BDAddr::default(),
+        device_id: crate::config::DeviceId::default(),
     }
 }
 

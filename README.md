@@ -4,7 +4,8 @@ Rust/Tokio collector for Delta M4-TL-US inverters on a Raspberry Pi 5
 running **64-bit Debian Trixie**. One rootful Podman Quadlet uses host BlueZ
 over D-Bus and writes to the host's **InfluxDB 1.x**, database **solar**, without
 authentication. The Dockerfile produces a standard OCI image usable by Docker
-or Podman; Quadlet itself uses Podman.
+or Podman. Quadlet itself uses Podman. A [native Apple Silicon build](#apple-silicon)
+is also available for macOS.
 
 ## Install on the Pi
 
@@ -33,10 +34,24 @@ curl --fail-with-body -X POST http://127.0.0.1:8086/query \
 Check the JSON response for an error as InfluxDB can return query errors with
 HTTP 200. The collector does not automatically create databases.
 
-Build in root's Podman image store, then install the configuration:
+Pull the [published image](#container-images) into root's Podman image store
+and tag it with the local name used by the Quadlet. Podman selects ARM64 on
+the Pi.
+
+```sh
+sudo podman pull ghcr.io/ericbuehl/delta-solar:latest
+sudo podman tag ghcr.io/ericbuehl/delta-solar:latest localhost/delta-solar:latest
+```
+
+Alternatively, build the same local image from this checkout:
 
 ```sh
 sudo podman build -t localhost/delta-solar:latest -f Dockerfile .
+```
+
+Install the configuration:
+
+```sh
 sudo install -m 0644 solar-inverters.env.example /etc/solar-inverters.env
 sudoedit /etc/solar-inverters.env
 sudo install -d /etc/containers/systemd
@@ -58,7 +73,9 @@ data. Local `*.env` files are ignored by Git.
 Quadlet's `[Install]` section arranges boot startup when the generator runs;
 do not `systemctl enable` the generated service. The named Podman volume
 `solar-inverters-data` persists queued readings across rebuilds and restarts.
-After rebuilding an image, run `sudo systemctl restart solar-inverters.service`.
+To update, repeat the pull and tag commands or rebuild locally, then run
+`sudo systemctl restart solar-inverters.service`. The Quadlet uses `Pull=never`,
+so publishing an image does not change the running service.
 
 Host networking makes `127.0.0.1:8086` reach the Pi's InfluxDB. Bluetooth uses
 the host's D-Bus socket, not a `/dev` device. No privileged flag or container
@@ -304,6 +321,49 @@ If panels are empty, verify the datasource database and widen the time range
 (inverters may be offline at night). The query in **Verify collection** above
 checks whether `Power` exists for each configured identifier. Use a panel's
 **Inspect → Query** to troubleshoot datasource errors.
+
+## Container images
+
+After the Rust checks pass on a push, GitHub Actions builds Linux ARM64 and
+AMD64 images and publishes them together at `ghcr.io/ericbuehl/delta-solar`.
+Pull request runs only perform the Rust checks.
+
+- `latest` tracks successful builds of the default branch (`main`).
+- `sha-<full-commit-SHA>` selects a specific build from a branch or tag push.
+  For example, pull the image for the checked-out commit with
+  `docker pull "ghcr.io/ericbuehl/delta-solar:sha-$(git rev-parse HEAD)"`.
+
+The publishing job uses GitHub's built-in `GITHUB_TOKEN`. After the first
+publish, the maintainer must set the [container package](https://github.com/users/ericbuehl/packages/container/package/delta-solar)
+to **Public** under **Package settings** to allow anonymous pulls.
+[GitHub creates new packages as private](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+even for a public repository.
+
+## Apple Silicon
+
+For a native macOS executable, download `delta-solar-aarch64-apple-darwin.tar.gz`
+from **Artifacts** on a successful push in the
+[Rust workflow](https://github.com/ericbuehl/delta-solar/actions/workflows/rust.yml).
+The `linux/arm64` container uses Linux BlueZ. The native executable uses
+CoreBluetooth and runs directly from Terminal.
+
+Give your [terminal Bluetooth access](https://github.com/deviceplug/btleplug#macos).
+Use a BLE scanner on the same Mac to find each inverter's **CoreBluetooth
+peripheral UUID**. The native build expects `serial=UUID` pairs in `INVERTERS`.
+Replace the example UUID below with your own, and set `INFLUX_URL` if InfluxDB
+runs on another host.
+
+```sh
+tar -xzf delta-solar-aarch64-apple-darwin.tar.gz
+export INVERTERS='example-a=12345678-1234-1234-1234-123456789abc'
+export SPOOL_DIR="$HOME/Library/Application Support/delta-solar"
+./delta-solar
+```
+
+To build locally on Apple Silicon, run
+`cargo build --locked --release --target aarch64-apple-darwin`. The executable
+is at `target/aarch64-apple-darwin/release/delta-solar`. The CLI is not
+notarized. Live inverter communication on macOS still needs verification.
 
 ## Protocol status and development
 

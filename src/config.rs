@@ -1,5 +1,4 @@
 use anyhow::{bail, ensure, Context, Result};
-use btleplug::api::BDAddr;
 use std::{env, num::NonZeroU64, path::PathBuf, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,17 +19,23 @@ impl std::str::FromStr for ConnectionMode {
     }
 }
 
+// CoreBluetooth exposes a Mac-local peripheral UUID instead of a hardware address.
+#[cfg(target_os = "macos")]
+pub type DeviceId = uuid::Uuid;
+#[cfg(not(target_os = "macos"))]
+pub type DeviceId = btleplug::api::BDAddr;
+
 pub struct Inverter {
     pub serial: String,
-    pub mac: BDAddr,
+    pub device_id: DeviceId,
 }
 
 fn parse_inverters(value: &str) -> Result<Vec<Inverter>> {
     let mut inverters = Vec::<Inverter>::new();
     for entry in value.split(',') {
-        let (serial, mac) = entry
+        let (serial, id) = entry
             .split_once('=')
-            .context("INVERTERS must contain serial=MAC pairs")?;
+            .context("INVERTERS must contain serial=device_id pairs")?;
         ensure!(
             !serial.is_empty()
                 && serial
@@ -38,15 +43,24 @@ fn parse_inverters(value: &str) -> Result<Vec<Inverter>> {
                     .all(|c| c.is_ascii_alphanumeric() || c == b'-'),
             "Invalid serial"
         );
-        ensure!(mac.is_ascii(), "Invalid Bluetooth MAC");
-        let mac: BDAddr = mac.parse().context("Invalid Bluetooth MAC")?;
+        #[cfg(target_os = "macos")]
+        let device_id: DeviceId = id
+            .parse()
+            .context("macOS requires a CoreBluetooth peripheral UUID")?;
+        #[cfg(not(target_os = "macos"))]
+        let device_id: DeviceId = {
+            ensure!(id.is_ascii(), "Invalid Bluetooth MAC");
+            id.parse().context("Invalid Bluetooth MAC")?
+        };
         ensure!(
-            !inverters.iter().any(|i| i.serial == serial || i.mac == mac),
+            !inverters
+                .iter()
+                .any(|i| i.serial == serial || i.device_id == device_id),
             "Duplicate inverter"
         );
         inverters.push(Inverter {
             serial: serial.into(),
-            mac,
+            device_id,
         });
     }
     Ok(inverters)
@@ -74,7 +88,7 @@ impl Config {
 
     fn from_settings(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let inverters =
-            get("INVERTERS").context("INVERTERS env var is required (serial=MAC pairs)")?;
+            get("INVERTERS").context("INVERTERS env var is required (serial=device_id pairs)")?;
         let setting = |key, default: &str| get(key).unwrap_or_else(|| default.into());
         let positive = |key, default| {
             setting(key, default)
@@ -105,19 +119,40 @@ impl Config {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+const TEST_INVERTER: &str = "a=12345678-1234-1234-1234-123456789abc";
+#[cfg(all(test, not(target_os = "macos")))]
+const TEST_INVERTER: &str = "a=AA:BB:CC:DD:EE:FF";
+
 #[cfg(test)]
 pub fn test_config() -> Config {
-    Config::from_settings(|key| (key == "INVERTERS").then(|| "a=AA:BB:CC:DD:EE:FF".into())).unwrap()
+    Config::from_settings(|key| (key == "INVERTERS").then(|| TEST_INVERTER.into())).unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn corebluetooth_identifiers_are_compared_by_value() {
+        let config = test_config();
+        assert_eq!(
+            config.inverters[0].device_id,
+            uuid::uuid!("12345678-1234-1234-1234-123456789abc")
+        );
+        assert!(parse_inverters(&format!(
+            "{TEST_INVERTER},b=12345678-1234-1234-1234-123456789ABC"
+        ))
+        .is_err());
+        assert!(parse_inverters("a=AA:BB:CC:DD:EE:FF").is_err());
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn inverter_addresses_are_compared_by_value() -> Result<()> {
         let inverters = parse_inverters("test-a=aabbccddeeff,b=00:11:22:33:44:55")?;
-        assert_eq!(inverters[0].mac, "AA:BB:CC:DD:EE:FF".parse()?);
+        assert_eq!(inverters[0].device_id, "AA:BB:CC:DD:EE:FF".parse()?);
         assert!(parse_inverters("a=aabbccddeeff,b=AA:BB:CC:DD:EE:FF").is_err());
         assert!(parse_inverters("a=aabbccddeeff,a=00:11:22:33:44:55").is_err());
         assert!(parse_inverters("bad tag=aabbccddeeff").is_err());
@@ -138,7 +173,7 @@ mod tests {
             "DISCONNECT_TIMEOUT_SECONDS",
         ] {
             let result = Config::from_settings(|name| match name {
-                "INVERTERS" => Some("a=aabbccddeeff".into()),
+                "INVERTERS" => Some(TEST_INVERTER.into()),
                 _ if name == key => Some("0".into()),
                 _ => None,
             });
