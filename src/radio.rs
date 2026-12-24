@@ -1,12 +1,12 @@
 use crate::{
-    config::{Config, DeviceId, Inverter},
+    config::{Config, Inverter},
     reading::Timing,
 };
 use anyhow::{bail, Context, Result};
 use btleplug::{
     api::{
-        Central, CentralEvent, Characteristic, Peripheral as _, ScanFilter, ValueNotification,
-        WriteType,
+        BDAddr, Central, CentralEvent, Characteristic, Peripheral as _, ScanFilter,
+        ValueNotification, WriteType,
     },
     platform::{Adapter, Peripheral},
 };
@@ -59,9 +59,9 @@ pub fn discard_ready_events<S: Stream + Unpin>(events: &mut S) -> Result<()> {
     }
 }
 
-async fn wait_for_target<S, T, Id: PartialEq>(events: &mut S, target: Id) -> Result<T>
+async fn wait_for_target<S, T>(events: &mut S, target: BDAddr) -> Result<T>
 where
-    S: Stream<Item = Option<(Id, T)>> + Unpin,
+    S: Stream<Item = Option<(BDAddr, T)>> + Unpin,
 {
     while let Some(event) = events.next().await {
         let Some((address, device)) = event else {
@@ -89,10 +89,7 @@ impl Radio {
         }
     }
 
-    async fn discover(&self, target: DeviceId) -> Result<Peripheral> {
-        #[cfg(target_os = "macos")]
-        let target = btleplug::platform::PeripheralId::from(target);
-
+    async fn discover(&self, target: BDAddr) -> Result<Peripheral> {
         // BlueZ starts the stream with known devices. Require a fresh sighting.
         let mut events = self
             .adapter
@@ -114,13 +111,7 @@ impl Radio {
                 return None;
             };
             match self.adapter.peripheral(&id).await {
-                Ok(device) => {
-                    #[cfg(target_os = "macos")]
-                    let device_id = id;
-                    #[cfg(not(target_os = "macos"))]
-                    let device_id = device.address();
-                    Some((device_id, device))
-                }
+                Ok(device) => Some((device.address(), device)),
                 Err(error) => {
                     debug!(%error, "Discovery peripheral disappeared before lookup");
                     None
@@ -172,7 +163,7 @@ impl Transport for Radio {
         let scan_start = Instant::now();
         let discovered = timeout_at(
             deadline.min(scan_start + config.scan_duration),
-            self.discover(inverter.device_id),
+            self.discover(inverter.mac),
         )
         .await
         .context("Discovery timed out waiting for a fresh target sighting")
@@ -296,8 +287,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn discovery_ignores_initial_devices_and_waits_for_fresh_target() -> Result<()> {
-        let target = "target";
-        let other = "other";
+        let target = BDAddr::from([1; 6]);
+        let other = BDAddr::from([2; 6]);
         let (sender, mut sightings) = futures::channel::mpsc::unbounded();
         // BlueZ reports known peripherals immediately when events() is opened.
         sender.unbounded_send(Some((target, "stale handle")))?;
@@ -320,8 +311,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn discovery_times_out_without_target_and_reports_closed_stream() -> Result<()> {
-        let target = "target";
-        let other = "other";
+        let target = BDAddr::from([1; 6]);
+        let other = BDAddr::from([2; 6]);
         let (sender, mut sightings) = futures::channel::mpsc::unbounded();
         sender.unbounded_send(Some((other, "wrong device")))?;
         let started = Instant::now();

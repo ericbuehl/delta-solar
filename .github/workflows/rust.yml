@@ -28,28 +28,6 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-  apple-silicon:
-    needs: check
-    if: github.event_name == 'push' && !github.event.deleted
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install stable Rust for Apple Silicon
-        run: rustup toolchain install stable --profile minimal --component clippy --target aarch64-apple-darwin --override
-      - name: Check macOS Bluetooth support
-        run: |
-          cargo clippy --locked --all-targets --all-features --target aarch64-apple-darwin -- -D warnings
-          cargo test --locked --target aarch64-apple-darwin
-      - name: Build and package the native executable
-        run: |
-          cargo build --locked --release --target aarch64-apple-darwin
-          tar -czf delta-solar-aarch64-apple-darwin.tar.gz -C target/aarch64-apple-darwin/release delta-solar
-      - uses: actions/upload-artifact@v7
-        with:
-          path: delta-solar-aarch64-apple-darwin.tar.gz
-          if-no-files-found: error
-          archive: false
-
   publish:
     needs: check
     if: github.event_name == 'push' && !github.event.deleted

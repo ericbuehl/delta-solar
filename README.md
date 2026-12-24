@@ -13,15 +13,9 @@ The collector reads environment variables at startup. See
 example. The InfluxDB database must already exist, and the collector needs
 write access to the spool directory.
 
-`INVERTERS` is required. It takes a comma-separated list of device mappings.
-
-- **Linux** uses BlueZ over the system D-Bus. Each mapping is `alias=MAC`.
-  Addresses are case-insensitive and can include or omit colons.
-- **macOS** uses CoreBluetooth. Each mapping is `alias=UUID`. The peripheral
-  UUID is specific to the Mac running the collector. The process needs
-  Bluetooth access.
-
-Each alias and device identifier must be unique. Aliases can contain ASCII
+`INVERTERS` is required. It takes a comma-separated list of `alias=MAC` pairs.
+Bluetooth MAC addresses are case-insensitive and can include or omit colons.
+Each alias and MAC address must be unique. Aliases can contain ASCII
 letters, digits and hyphens. Choose stable aliases such as `inverter-a`.
 They appear in logs and in the InfluxDB `serial` tag. Changing an alias starts
 a new series. Keep environment files, Bluetooth captures, logs and queued
@@ -154,12 +148,16 @@ SELECT * FROM "inverter_bluetooth" GROUP BY "serial" ORDER BY time DESC LIMIT 5
 The [Rust workflow](.github/workflows/rust.yml) checks pushes and pull requests.
 Successful push builds publish a Linux AMD64/ARM64 image with a
 `sha-<full-commit-SHA>` tag. The default branch also updates `latest`.
-The native Apple Silicon build is available as a workflow artifact.
 
-The [Dockerfile](Dockerfile) builds the Linux collector. The example
-[Podman Quadlet](solar-inverters.container) uses host networking, the system
-D-Bus socket and a named volume for the queue. The read-only socket mount
-still permits calls to host services.
+```sh
+docker pull ghcr.io/ericbuehl/delta-solar:latest
+```
+
+The [Dockerfile](Dockerfile) builds the Linux collector. Live collection
+requires a Bluetooth adapter accessible through BlueZ over the system D-Bus.
+The example [Podman Quadlet](solar-inverters.container) uses host networking,
+the system D-Bus socket and a named volume for the queue. The read-only
+socket mount still permits calls to host services.
 
 The protocol implementation is based on
 [jat255/solar-inverter-datalogger](https://github.com/jat255/solar-inverter-datalogger).
@@ -176,5 +174,4 @@ cargo test --locked
 ```
 
 Live testing has confirmed per-poll reads and uploads on a Raspberry Pi 5.
-Persistent connections on the Pi and live reads on macOS still need hardware
-verification.
+Persistent connections on the Pi still need hardware verification.
