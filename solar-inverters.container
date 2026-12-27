@@ -7,7 +7,7 @@ StartLimitIntervalSec=0
 
 [Container]
 Image=localhost/delta-solar:latest
-Pull=never
+Pull=newer
 ContainerName=solar-inverters
 Network=host
 EnvironmentFile=/etc/solar-inverters.env

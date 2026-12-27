@@ -2,9 +2,10 @@
 
 This Rust service polls Delta M4-TL-US inverters over Bluetooth Low Energy
 (BLE) and writes production readings and connection metrics to InfluxDB 1.x.
-It queues readings on disk during database outages. The included
-[Grafana dashboard](grafana/solar-dashboard.json) shows production and
-Bluetooth reliability for each inverter.
+It queues readings on disk during database outages.
+[Delta Solar Inverters](grafana/solar-dashboard.json) shows live production
+and Bluetooth reliability. [Delta Solar History](grafana/history-dashboard.json)
+compares inverter production with an optional Tesla archive.
 
 ## Configuration
 
@@ -105,20 +106,109 @@ attempt by at least ten seconds. The worker ignores incomplete `.tmp` files.
 The queue has no expiry or size limit. Monitor free disk space during
 prolonged outages.
 
-## Grafana dashboard
+## Tesla historical import
 
-[Delta Solar](grafana/solar-dashboard.json) uses Grafana's
+The optional [archive importer](tools/import_tesla.py) writes site-wide
+production to two measurements in the same InfluxDB 1.x database. Each
+has a `site_id` tag and a `source=tesla` tag. Other data sources can use
+the same field names and a different source tag. Always filter by site and
+source to avoid double counting.
+
+| Measurement | Field | Meaning | Unit |
+| --- | --- | --- | --- |
+| `site_power` | `Power` | Reported `solar_power` at the original timestamp | kW |
+| `site_power` | `IntervalPower` | Same reading at the estimated interval start | kW |
+| `site_energy` | `DailyEnergy` | Reported `solar_energy_exported` for one day | kWh |
+
+Use `SUM("DailyEnergy")` for period totals. The importer divides watts and
+watt-hours by 1,000. It keeps the UTC instants of the original readings,
+excludes the archive's in-progress date (including future placeholders)
+and keeps previous days from the current monthly file.
+
+The extra power field assumes fixed UTC−08:00 interval-end
+labels. It shifts them back 15 minutes plus the Pacific daylight saving
+offset at midnight on the reported date. Identical spring overlaps collapse
+only in the aligned field. Fall gaps stay empty. Recheck this empirical
+alignment after a clock or reporting change and before using another site.
+Never add the two power fields together.
+
+Run with Python 3.9+ and Pacific time zone data from the repository root. The default input is
+`~/Tesla Solar History`, containing `coverage.json`, `SHA256SUMS`, and the
+raw `power/` and `energy/` trees. An alternate directory can be supplied as
+a positional argument. Set `INFLUX_URL` and `INFLUX_DATABASE` as for the
+collector, or pass `--url` and `--database`. Use a database with retention
+long enough to cover the entire archive.
+
+```sh
+# Local checks only
+python3 tools/import_tesla.py
+# Insert missing points and compare stored values to the archive
+python3 tools/import_tesla.py --write
+# Check stored values without writing
+python3 tools/import_tesla.py --verify
+```
+
+The importer checks file hashes, collapses identical readings at the same
+timestamp, and stops on conflicting values. Rerun after refreshing the
+archive to pick up newly completed days.
+
+## Grafana dashboards
+
+Both dashboards use Grafana's
 `dashboard.grafana.app/v2` format and an InfluxQL data source. The placeholder
-`solar-influxdb` must match the data source UID in every panel and in the
-inverter selector. The selector discovers `serial` tags on dashboard load.
+`solar-influxdb` must match the data source UID in every panel and query
+variable. Keep deployment-specific UIDs and saved variable values out of
+the shared JSON files.
 
-The dashboard shows power, reported energy, AC and PV measurements, sample
+### Delta Solar Inverters
+
+The inverter selector discovers `serial` tags on dashboard load. The
+dashboard shows power, reported energy, AC and PV measurements, sample
 counts, connection uptime and reconnects. It refreshes every minute and
 defaults to the last hour in Pacific time. **Recent power** always covers the
 last five minutes of wall-clock time, even when viewing historical data.
 
 Gaps indicate missing readings. The stacked chart can understate production
 when an inverter is missing. Delayed uploads can fill gaps later.
+
+### Delta Solar History
+
+The dashboard assumes one Tesla site. It looks up the site ID and the
+M4-TL-US inverter aliases in InfluxDB. Select two distinct inverters for
+that site. The second selector excludes the first selection. The site ID
+and inverter selections stay out of the dashboard URL.
+
+Daily production uses Tesla's reported totals and Delta's `DailyEnergy`
+counters from `inverter_data`. Grafana joins daily values by timestamp for
+the paired statistics and differences. Positive differences mean higher
+Delta production. Monthly and annual tables sum **available** days in the
+selected range independently and show both day counts. A partial period
+or a source with no days is not a whole-period comparison.
+
+Choose whole Pacific days. The default range ends at midnight. Daily
+buckets start at 08:00 UTC (midnight PST or 01:00 PDT). The counter query
+splits each day into three eight-hour windows starting at 08:10, 16:10 and
+00:10 UTC. The first spans the observed resets around 15:30 and 16:04 UTC.
+The ten-minute offset assumes the counters are flat overnight.
+
+For each inverter, subtract the first window's opening reading from its
+peak and add the final window's closing reading. This recovers production
+before reset. Require a positive drop from peak to first-window close,
+at least 180 counter samples per window and both inverters. The reset and
+coverage panels help flag changes. These checks cannot detect every outage,
+extra reset or partial day. Revalidate as inverter clocks drift or seasons
+change.
+
+The power chart separately sums the two per-inverter 15-minute means and
+compares them with `IntervalPower`. The sample minimum applies per inverter
+to power only. The difference and hours panels use overlapping intervals.
+Neither daily production nor the rollups depend on integrating power.
+
+Import refreshed Tesla archives manually with the commands above. The
+dashboard picks up Delta changes on refresh without a scheduled job or a
+stored comparison. Legacy `tesla_power`, `tesla_energy` and
+`solar_comparison` measurements can remain as read-only rollback copies.
+Run the history tests with `python3 -B -m unittest discover -s tools`.
 
 ## Diagnostics
 
